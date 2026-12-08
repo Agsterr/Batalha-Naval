@@ -1,0 +1,259 @@
+name: Android e Play Store
+
+# Todo push roda os testes e gera o APK e o AAB assinados. Nos branches main, claude/** e ccr-*, se os segredos
+# existirem, ENVIA o AAB para a Google Play sozinho (faixa e situação: variáveis PLAY_TRACK e PLAY_RELEASE_STATUS).
+# Sem os segredos, só gera os arquivos (artefatos da execução) e avisa no resumo. Veja docs/PUBLICAR.md.
+# Mesmo padrão do Encaixa (jogo_Android) e do Cartas Max (uno_max).
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      track:
+        description: "Faixa da Play (auto = variável PLAY_TRACK, senão internal)"
+        type: choice
+        default: auto
+        options: [auto, internal, alpha, beta, production]
+      status:
+        description: "auto = variável PLAY_RELEASE_STATUS (padrão draft). draft até a 1ª aprovação, depois completed"
+        type: choice
+        default: auto
+        options: [auto, draft, completed]
+
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  PACKAGE: com.agsterr.batalhanaval
+
+jobs:
+  testes:
+    name: Testes
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: 3.50.0
+          cache: true
+      - run: flutter pub get
+      - run: dart format --set-exit-if-changed -l 120 lib test
+      - run: flutter analyze
+      - run: flutter test
+
+  release:
+    name: AAB e APK
+    needs: testes
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: app
+    outputs:
+      code: ${{ steps.versao.outputs.code }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Definir versão
+        id: versao
+        run: |
+          set -euo pipefail
+          LINHA=$(grep '^version:' pubspec.yaml | awk '{print $2}')
+          NOME="${LINHA%%+*}"
+          # A Play só aceita versionCode maior que o último enviado: o número da execução sempre cresce.
+          CODE=$((100 + ${{ github.run_number }}))
+          echo "name=${NOME}" >> "$GITHUB_OUTPUT"
+          echo "code=${CODE}" >> "$GITHUB_OUTPUT"
+          echo "Versão ${NOME}+${CODE}"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: 3.50.0
+          cache: true
+      # Sem cache, cada execução baixa de novo o Gradle e as dependências.
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('app/android/**/*.gradle*', 'app/android/gradle/wrapper/gradle-wrapper.properties', 'app/pubspec.lock') }}
+          restore-keys: gradle-${{ runner.os }}-
+      # Sem a chave de produção, o APK sai assinado com a chave de debug. Guardá-la no cache faz todos os
+      # APKs de teste terem a mesma assinatura, e o celular aceita atualizar sem desinstalar.
+      - name: Mesma chave de debug em todos os builds
+        uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: chave-debug-batalha-naval-v1
+
+      - name: Assinatura (chave de upload)
+        id: assinatura
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "$KEYSTORE_BASE64" ] || [ -z "$KEYSTORE_PASSWORD" ] || [ -z "$KEY_ALIAS" ] || [ -z "$KEY_PASSWORD" ]; then
+            echo "::warning::Segredos ANDROID_KEYSTORE_* ausentes: assina com a chave de teste (a Play recusa)."
+            echo "ok=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/batalha-naval.jks"
+          echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/batalha-naval.jks" >> "$GITHUB_ENV"
+          echo "ok=true" >> "$GITHUB_OUTPUT"
+
+      - name: Gerar AAB e APK
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ADMOB_APP_ID: ${{ secrets.ADMOB_APP_ID }}
+          ADMOB_PREMIADO: ${{ secrets.ADMOB_PREMIADO }}
+          ADMOB_INTERSTICIAL: ${{ secrets.ADMOB_INTERSTICIAL }}
+          ADMOB_BANNER: ${{ secrets.ADMOB_BANNER }}
+        run: |
+          set -euo pipefail
+          # Só repassa o que existe: um define vazio apagaria o padrão do app (os IDs de teste do Google).
+          DEFINES=()
+          add() { [ -n "$2" ] && DEFINES+=(--dart-define="$1=$2") || true; }
+          add ADMOB_PREMIADO "$ADMOB_PREMIADO"
+          add ADMOB_INTERSTICIAL "$ADMOB_INTERSTICIAL"
+          add ADMOB_BANNER "$ADMOB_BANNER"
+          VERSAO=(--build-name=${{ steps.versao.outputs.name }} --build-number=${{ steps.versao.outputs.code }})
+          flutter pub get
+          flutter build appbundle --release "${VERSAO[@]}" "${DEFINES[@]}"
+          flutter build apk --release "${VERSAO[@]}" "${DEFINES[@]}"
+
+      # O SDK de anúncios fecha o app na abertura se o ID do AdMob estiver vazio no manifesto.
+      - name: Conferir ID do AdMob no APK
+        run: |
+          AAPT2=$(ls "$ANDROID_HOME"/build-tools/*/aapt2 | sort -V | tail -1)
+          "$AAPT2" dump xmltree --file AndroidManifest.xml build/app/outputs/flutter-apk/app-release.apk \
+            | grep -A2 'com.google.android.gms.ads.APPLICATION_ID' | tee /dev/stderr | grep -q 'ca-app-pub-'
+
+      # O AdMob e o Firebase pedem o SHA-1 da chave que assina o app (é público, não é segredo).
+      - name: SHA-1 da chave de assinatura
+        env:
+          SENHA: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          {
+            echo "### SHA-1 da chave de assinatura deste build"
+            if [ "${{ steps.assinatura.outputs.ok }}" = "true" ]; then
+              echo "Chave de upload (segredos do GitHub). Na Play, a chave final é a do Google (Assinatura de apps)."
+              keytool -list -v -keystore "$ANDROID_KEYSTORE_PATH" -alias "$ALIAS" -storepass "$SENHA" | grep -E "SHA1:|SHA256:" || echo "(não consegui ler a chave)"
+            else
+              echo "Chave de teste (debug), a mesma em todas as execuções: serve para instalar no celular, não para a Play."
+            fi
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Guardar AAB e APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: batalha-naval-android
+          path: |
+            app/build/app/outputs/bundle/release/app-release.aab
+            app/build/app/outputs/flutter-apk/app-release.apk
+            app/build/app/outputs/mapping/release/mapping.txt
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Pode enviar para a Play?
+        id: play
+        env:
+          PLAY_JSON: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON }}
+          EVENTO: ${{ github.event_name }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          # Só envia com conta de serviço e chave de upload, e só em push/disparo manual nos branches de publicar.
+          if [ "$EVENTO" = "pull_request" ]; then echo "ok=false" >> "$GITHUB_OUTPUT"; exit 0; fi
+          case "$BRANCH" in main|claude/*|ccr-*) ;; *) echo "ok=false" >> "$GITHUB_OUTPUT"; exit 0 ;; esac
+          if [ -n "$PLAY_JSON" ] && [ "${{ steps.assinatura.outputs.ok }}" = "true" ]; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::Não enviei para a Play: faltam PLAY_SERVICE_ACCOUNT_JSON ou ANDROID_KEYSTORE_* (veja docs/PUBLICAR.md). O AAB ficou nos artefatos."
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+          fi
+          [ -f build/app/outputs/mapping/release/mapping.txt ] && echo "mapping=app/build/app/outputs/mapping/release/mapping.txt" >> "$GITHUB_OUTPUT" || true
+
+      # Faixa e situação: escolha manual no disparo > variável PLAY_TRACK / PLAY_RELEASE_STATUS > internal / rascunho.
+      - name: Faixa e situação
+        id: faixa
+        env:
+          INPUT_TRACK: ${{ github.event.inputs.track }}
+          INPUT_STATUS: ${{ github.event.inputs.status }}
+          VAR_TRACK: ${{ vars.PLAY_TRACK }}
+          VAR_STATUS: ${{ vars.PLAY_RELEASE_STATUS }}
+        run: |
+          set -euo pipefail
+          [ "${INPUT_TRACK:-}" = "auto" ] && INPUT_TRACK=""
+          [ "${INPUT_STATUS:-}" = "auto" ] && INPUT_STATUS=""
+          echo "track=${INPUT_TRACK:-${VAR_TRACK:-internal}}" >> "$GITHUB_OUTPUT"
+          echo "status=${INPUT_STATUS:-${VAR_STATUS:-draft}}" >> "$GITHUB_OUTPUT"
+
+      - name: Enviar para a Play (${{ steps.faixa.outputs.track }})
+        if: steps.play.outputs.ok == 'true'
+        uses: r0adkll/upload-google-play@v1
+        with:
+          serviceAccountJsonPlainText: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON }}
+          packageName: ${{ env.PACKAGE }}
+          releaseFiles: app/build/app/outputs/bundle/release/app-release.aab
+          mappingFile: ${{ steps.play.outputs.mapping }}
+          track: ${{ steps.faixa.outputs.track }}
+          status: ${{ steps.faixa.outputs.status }}
+          releaseName: ${{ steps.versao.outputs.name }} (${{ steps.versao.outputs.code }})
+
+      - name: Resumo
+        if: always()
+        run: |
+          V="${{ steps.versao.outputs.name }}+${{ steps.versao.outputs.code }}"
+          if [ "${{ steps.play.outputs.ok }}" = "true" ]; then
+            echo "### Batalha Naval Max $V enviado para a Play: faixa ${{ steps.faixa.outputs.track }}, situação ${{ steps.faixa.outputs.status }}" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "### Batalha Naval Max $V: AAB e APK nos artefatos desta execução (não foi enviado para a Play)" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  # Abre o APK de verdade num emulador Android: pega o app que fecha ao abrir (ex.: ID do AdMob vazio).
+  emulador:
+    name: Abrir no emulador
+    needs: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: batalha-naval-android
+          path: apk
+      - name: Habilitar KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: google_apis
+          arch: x86_64
+          disable-animations: true
+          script: ./ferramentas/testar_no_emulador.sh "$(find apk -name app-release.apk | head -1)"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: emulador
+          path: emulador/

@@ -1,0 +1,6 @@
+# Chaves e segredos nunca vão para o repositório.
+*.jks
+*.keystore
+key.properties
+google-services.json
+.env

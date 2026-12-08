@@ -1,0 +1,48 @@
+name: Agente na nuvem → main
+
+# Sessões do Claude Code na nuvem só conseguem enviar para o próprio branch (ccr-* ou claude/**).
+# Este workflow mescla esse branch na main sozinho (cria a main se ainda não existir).
+# Com conflito o workflow falha e nada é mesclado: atualize o branch com a main (git pull origin main) e envie de novo.
+# O envio para a Play já acontece no push do próprio branch (workflow "Android e Play Store").
+on:
+  push:
+    branches:
+      - "ccr-*"
+      - "claude/**"
+
+concurrency:
+  group: cloud-to-main
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  merge:
+    name: Mesclar na main
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Mesclar ${{ github.ref_name }} na main
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if ! git ls-remote --exit-code --heads origin main >/dev/null 2>&1; then
+            git push origin "HEAD:refs/heads/main"
+            echo "### A main não existia: criada a partir de ${GITHUB_REF_NAME}" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          git checkout -B main origin/main
+          if git merge-base --is-ancestor "origin/${GITHUB_REF_NAME}" HEAD; then
+            echo "Nada novo para a main."; exit 0
+          fi
+          if ! git merge --no-edit "origin/${GITHUB_REF_NAME}" -m "Mescla ${GITHUB_REF_NAME} na main"; then
+            echo "::error::Conflito ao mesclar ${GITHUB_REF_NAME} na main. Atualize o branch com a main (git pull origin main) e envie de novo."
+            exit 1
+          fi
+          git push origin HEAD:main
+          echo "### ${GITHUB_REF_NAME} mesclado na main" >> "$GITHUB_STEP_SUMMARY"
